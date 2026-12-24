@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::CoreError;
-use crate::sanitize::contains_forbidden_singleline_char;
+use crate::sanitize::has_hidden_chars;
 
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_PATH_DEPTH: usize = 128;
@@ -25,7 +25,7 @@ impl RepoPath {
         if s.starts_with('/') || s.ends_with('/') {
             return Err(CoreError::InvalidPath("leading or trailing slash forbidden".to_string()));
         }
-        if s.contains('\\') || contains_forbidden_singleline_char(s) {
+        if s.contains('\\') || has_hidden_chars(s) {
             return Err(CoreError::InvalidPath(
                 "control character, bidi override, zero-width, or backslash forbidden".to_string(),
             ));
@@ -110,7 +110,7 @@ pub fn validate_safe_symlink_target(
     }
     let target = std::str::from_utf8(target_bytes)
         .map_err(|_| CoreError::InvalidPath("non-utf8 symlink target".to_string()))?;
-    if target.starts_with('/') || target.contains('\\') || contains_forbidden_singleline_char(target)
+    if target.starts_with('/') || target.contains('\\') || has_hidden_chars(target)
     {
         return Err(CoreError::InvalidPath(
             "absolute, backslash, control, or bidi symlink target forbidden".to_string(),

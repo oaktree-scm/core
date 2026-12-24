@@ -1,45 +1,42 @@
 use crate::CoreError;
 
-pub fn is_trojan_bidi_or_zero_width(ch: char) -> bool {
+fn is_disguise(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
+        '\u{202A}'..='\u{202E}'
+            | '\u{2061}'..='\u{2064}'
             | '\u{2066}'..='\u{206F}'
-            | '\u{061C}'
             | '\u{FEFF}'
             | '\u{FFF9}'..='\u{FFFB}'
     )
 }
 
-pub fn contains_forbidden_singleline_char(s: &str) -> bool {
-    s.chars().any(|ch| {
-        ch == '\0'
-            || (ch as u32) < 0x20
-            || ch == '\x7f'
-            || ('\u{0080}'..='\u{009F}').contains(&ch)
-            || is_trojan_bidi_or_zero_width(ch)
-    })
+fn shapes_writing(ch: char) -> bool {
+    matches!(ch, '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{061C}')
+}
+
+pub fn is_hidden(before: Option<char>, ch: char) -> bool {
+    let is_after_a_letter = before.is_some_and(|ch| !ch.is_ascii() && !shapes_writing(ch));
+    is_disguise(ch) || (shapes_writing(ch) && !is_after_a_letter)
+}
+
+pub fn has_hidden_chars(line: &str) -> bool {
+    let mut before = None;
+    line.chars().any(|ch| ch.is_control() || is_hidden(before.replace(ch), ch))
 }
 
 pub fn validate_clean_text(s: &str, max_bytes: usize) -> Result<&str, CoreError> {
     if s.len() > max_bytes {
         return Err(CoreError::BoundExceeded);
     }
-    for ch in s.chars() {
-        if ch == '\0'
-            || ((ch as u32) < 0x20 && ch != '\n' && ch != '\r' && ch != '\t')
-            || ch == '\x7f'
-            || ('\u{0080}'..='\u{009F}').contains(&ch)
-            || is_trojan_bidi_or_zero_width(ch)
-        {
-            return Err(CoreError::Sanitization(
-                "forbidden control, NUL, or Unicode Trojan-Source character".to_string(),
-            ));
-        }
+    let is_unwanted = |ch: char| is_disguise(ch) || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'));
+    match s.chars().find(|ch| is_unwanted(*ch)) {
+        Some(ch) => Err(CoreError::Sanitization(format!(
+            "the text holds the hidden character {}, which can disguise what it says",
+            ch.escape_unicode()
+        ))),
+        None => Ok(s),
     }
-    Ok(s)
 }
 
 pub fn validate_identifier(s: &str, max_bytes: usize) -> Result<&str, CoreError> {
@@ -51,7 +48,7 @@ pub fn validate_identifier(s: &str, max_bytes: usize) -> Result<&str, CoreError>
             "forbidden identifier prefix or sequence: {s}"
         )));
     }
-    if contains_forbidden_singleline_char(s) {
+    if has_hidden_chars(s) {
         return Err(CoreError::Sanitization(
             "forbidden control or bidi character in identifier".to_string(),
         ));
@@ -72,7 +69,7 @@ pub fn validate_ref_name(s: &str) -> Result<&str, CoreError> {
     if s.is_empty() || s.len() > 512 {
         return Err(CoreError::Sanitization("invalid ref name length".to_string()));
     }
-    if s.starts_with('/') || s.ends_with('/') || contains_forbidden_singleline_char(s) {
+    if s.starts_with('/') || s.ends_with('/') || has_hidden_chars(s) {
         return Err(CoreError::Sanitization(
             "forbidden slash or control/bidi character in ref name".to_string(),
         ));
@@ -94,7 +91,7 @@ pub fn validate_ref_name(s: &str) -> Result<&str, CoreError> {
 }
 
 pub fn validate_kv_component(s: &str) -> Result<&str, CoreError> {
-    if s.len() > 2048 || contains_forbidden_singleline_char(s) {
+    if s.len() > 2048 || has_hidden_chars(s) {
         return Err(CoreError::Sanitization(
             "forbidden NUL, control, or bidi character in catalog key component".to_string(),
         ));

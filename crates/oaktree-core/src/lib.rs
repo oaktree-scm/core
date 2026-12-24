@@ -14,8 +14,8 @@ pub use codec::{CanonicalReader, CanonicalWriter};
 pub use diff::{DiffHunk, DiffLine, DiffLineKind, DiffOp, histogram_diff_lines, unified_hunks};
 pub use path::{MAX_SEGMENT_BYTES, RepoPath, validate_safe_symlink_target};
 pub use sanitize::{
-    contains_forbidden_singleline_char, is_trojan_bidi_or_zero_width, validate_clean_text,
-    validate_identifier, validate_kv_component, validate_ref_name,
+    has_hidden_chars, is_hidden, validate_clean_text, validate_identifier, validate_kv_component,
+    validate_ref_name,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +66,30 @@ mod tests {
         assert!(validate_ref_name("heads/main").is_ok());
         assert!(validate_ref_name("heads/main\0injected").is_err());
         assert!(validate_ref_name("heads/\u{202E}niam").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn every_writing_system_is_welcome_and_disguises_are_not() -> Result<(), CoreError> {
+        let written = [
+            "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}",
+            "\u{0915}\u{094d}\u{200d}\u{0937}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{65e5}\u{672c}\u{8a9e}",
+        ];
+        for name in written {
+            assert!(RepoPath::new(format!("docs/{name}.md")).is_ok(), "{name}");
+            assert!(validate_ref_name(&format!("heads/{name}")).is_ok(), "{name}");
+            assert!(validate_clean_text(&format!("Add {name}!\u{200f}\n"), 200).is_ok(), "{name}");
+        }
+        for disguise in ["ma\u{200d}in", "\u{200b}main", "\u{e9}\u{200b}\u{200b}", "ma\u{feff}in", "\u{202e}niam"] {
+            assert!(RepoPath::new(disguise).is_err(), "{disguise:?}");
+            assert!(validate_ref_name(disguise).is_err(), "{disguise:?}");
+        }
+        for disguise in ["a\u{202e}b", "a\u{2066}b", "a\u{feff}b", "a\0b", "a\x1b[2Jb", "a\u{85}b"] {
+            assert!(validate_clean_text(disguise, 200).is_err(), "{disguise:?}");
+        }
         Ok(())
     }
 
