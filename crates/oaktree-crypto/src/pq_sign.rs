@@ -1,9 +1,8 @@
-use ed25519_dalek::{Signature as EdSignature, Signer as _, SigningKey as EdSigningKey, Verifier as _, VerifyingKey as EdVerifyingKey};
-use ml_dsa::{B32, EncodedSignature, EncodedVerifyingKey, Keypair as _, MlDsa65, Signature as PqSignature, SigningKey as PqSigningKey, VerifyingKey as PqVerifyingKey};
+use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey};
+use ed25519_dalek::{Signature as EdSignature, Signer as _, SigningKey as EdSigningKey, VerifyingKey as EdVerifyingKey};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 use crate::hash::{HashDomain, constant_time_eq, hash_chunks};
 use crate::{CryptoError, fill_random};
 
@@ -57,7 +56,9 @@ impl HybridPublicKey {
             _ => false,
         };
 
-        let pq_ok = verify_ml_dsa(&self.ml_dsa_65, &transcript, &signature.ml_dsa_65_sig);
+        let pq_ok = UnparsedPublicKey::new(&ML_DSA_65, &self.ml_dsa_65)
+            .verify(&transcript, &signature.ml_dsa_65_sig)
+            .is_ok();
 
         if id_ok && ed_ok && pq_ok {
             Ok(())
@@ -67,20 +68,6 @@ impl HybridPublicKey {
             Err(CryptoError::SignatureVerificationFailed)
         }
     }
-}
-
-fn verify_ml_dsa(pk_bytes: &[u8], transcript: &[u8], sig_bytes: &[u8]) -> bool {
-    let Ok(enc_vk) = EncodedVerifyingKey::<MlDsa65>::try_from(pk_bytes) else {
-        return false;
-    };
-    let vk = PqVerifyingKey::<MlDsa65>::decode(&enc_vk);
-    let Ok(enc_sig) = EncodedSignature::<MlDsa65>::try_from(sig_bytes) else {
-        return false;
-    };
-    let Some(sig) = PqSignature::<MlDsa65>::decode(&enc_sig) else {
-        return false;
-    };
-    vk.verify(transcript, &sig).is_ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -96,39 +83,42 @@ pub struct HybridSignature {
     pub ml_dsa_65_sig: Vec<u8>,
 }
 
-#[derive(ZeroizeOnDrop)]
 pub struct HybridKeypair {
-    ed25519_seed: [u8; 32],
-    ml_dsa_seed: [u8; 32],
-    #[zeroize(skip)]
-    public: OnceLock<HybridPublicKey>,
+    seed: Zeroizing<[u8; 64]>,
+    ed25519: EdSigningKey,
+    ml_dsa: PqdsaKeyPair,
+    public: HybridPublicKey,
 }
 
 impl HybridKeypair {
     pub fn generate() -> Result<Self, CryptoError> {
-        let mut ed25519_seed = [0u8; 32];
-        let mut ml_dsa_seed = [0u8; 32];
-        fill_random(&mut ed25519_seed)?;
-        fill_random(&mut ml_dsa_seed)?;
-        Ok(Self {
-            ed25519_seed,
-            ml_dsa_seed,
-            public: OnceLock::new(),
-        })
+        let mut seed = Zeroizing::new([0u8; 64]);
+        fill_random(seed.as_mut_slice())?;
+        Self::from_seed(seed)
     }
 
     pub fn from_seed_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        if bytes.len() != 64 {
-            return Err(CryptoError::InvalidSecretKey);
-        }
-        let mut ed25519_seed = [0u8; 32];
-        let mut ml_dsa_seed = [0u8; 32];
-        ed25519_seed.copy_from_slice(&bytes[..32]);
-        ml_dsa_seed.copy_from_slice(&bytes[32..64]);
+        let seed = <[u8; 64]>::try_from(bytes).map_err(|_| CryptoError::InvalidSecretKey)?;
+        Self::from_seed(Zeroizing::new(seed))
+    }
+
+    fn from_seed(seed: Zeroizing<[u8; 64]>) -> Result<Self, CryptoError> {
+        let (own, ml_dsa_seed) =
+            seed.split_first_chunk::<32>().ok_or(CryptoError::InvalidSecretKey)?;
+        let ed25519 = EdSigningKey::from_bytes(own);
+        let ml_dsa = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, ml_dsa_seed)
+            .map_err(|_| CryptoError::InvalidSecretKey)?;
+        let ed25519_public = ed25519.verifying_key().to_bytes();
+        let ml_dsa_public = ml_dsa.public_key().as_ref().to_vec();
         Ok(Self {
-            ed25519_seed,
-            ml_dsa_seed,
-            public: OnceLock::new(),
+            public: HybridPublicKey {
+                key_id: HybridPublicKey::compute_key_id(&ed25519_public, &ml_dsa_public),
+                ed25519: ed25519_public,
+                ml_dsa_65: ml_dsa_public,
+            },
+            seed,
+            ed25519,
+            ml_dsa,
         })
     }
 
@@ -142,45 +132,22 @@ impl HybridKeypair {
     }
 
     pub fn export_seed_bytes(&self) -> [u8; 64] {
-        let mut out = [0u8; 64];
-        out[..32].copy_from_slice(&self.ed25519_seed);
-        out[32..64].copy_from_slice(&self.ml_dsa_seed);
-        out
+        *self.seed
     }
 
     pub fn public_key(&self) -> HybridPublicKey {
-        self.public.get_or_init(|| self.derive_public_key()).clone()
-    }
-
-    fn derive_public_key(&self) -> HybridPublicKey {
-        let ed_sk = EdSigningKey::from_bytes(&self.ed25519_seed);
-        let ed_pk = ed_sk.verifying_key().to_bytes();
-        let pq_seed = B32::from(self.ml_dsa_seed);
-        let pq_sk = PqSigningKey::<MlDsa65>::from_seed(&pq_seed);
-        let pq_pk_enc = pq_sk.verifying_key().encode();
-        let pq_pk = pq_pk_enc.as_slice().to_vec();
-        let key_id = HybridPublicKey::compute_key_id(&ed_pk, &pq_pk);
-        HybridPublicKey {
-            key_id,
-            ed25519: ed_pk,
-            ml_dsa_65: pq_pk,
-        }
+        self.public.clone()
     }
 
     pub fn sign(&self, domain_tag: &[u8], message: &[u8]) -> HybridSignature {
-        let pubkey = self.public_key();
-        let transcript = build_transcript(&pubkey.key_id, domain_tag, message);
-        let ed_sk = EdSigningKey::from_bytes(&self.ed25519_seed);
-        let ed_sig = ed_sk.sign(&transcript).to_bytes().to_vec();
-
-        let pq_seed = B32::from(self.ml_dsa_seed);
-        let pq_sk = PqSigningKey::<MlDsa65>::from_seed(&pq_seed);
-        let pq_sig = pq_sk.sign(&transcript).encode();
-
+        let transcript = build_transcript(&self.public.key_id, domain_tag, message);
+        let mut ml_dsa_65_sig = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        let signed = self.ml_dsa.sign(&transcript, &mut ml_dsa_65_sig).unwrap_or(0);
+        ml_dsa_65_sig.truncate(signed);
         HybridSignature {
-            key_id: pubkey.key_id,
-            ed25519_sig: ed_sig,
-            ml_dsa_65_sig: pq_sig.as_slice().to_vec(),
+            key_id: self.public.key_id,
+            ed25519_sig: self.ed25519.sign(&transcript).to_bytes().to_vec(),
+            ml_dsa_65_sig,
         }
     }
 }
@@ -196,4 +163,59 @@ fn build_transcript(key_id: &[u8; 16], domain_tag: &[u8], message: &[u8]) -> Vec
     out.extend_from_slice(&(message.len() as u64).to_le_bytes());
     out.extend_from_slice(message);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ml_dsa::{
+        B32, EncodedSignature, EncodedVerifyingKey, Keypair as _, MlDsa65, Signature, SigningKey,
+        Verifier as _, VerifyingKey,
+    };
+
+    #[test]
+    fn another_implementation_of_the_standard_agrees() -> Result<(), CryptoError> {
+        for start in 0..8u8 {
+            let seed: Vec<u8> = (0..64).map(|at| start.wrapping_mul(31).wrapping_add(at)).collect();
+            let own = HybridKeypair::from_seed_bytes(&seed)?;
+            let pq_seed =
+                B32::try_from(&seed[32..]).map_err(|_| CryptoError::InvalidSecretKey)?;
+            let other = SigningKey::<MlDsa65>::from_seed(&pq_seed);
+            assert_eq!(other.verifying_key().encode().as_slice(), own.public.ml_dsa_65);
+
+            let transcript = build_transcript(&own.public.key_id, b"test", &seed);
+            let mut signature = own.sign(b"test", &seed);
+            let encoded = EncodedSignature::<MlDsa65>::try_from(&signature.ml_dsa_65_sig[..])
+                .map_err(|_| CryptoError::InvalidSignature)?;
+            let decoded =
+                Signature::<MlDsa65>::decode(&encoded).ok_or(CryptoError::InvalidSignature)?;
+            let public = EncodedVerifyingKey::<MlDsa65>::try_from(&own.public.ml_dsa_65[..])
+                .map_err(|_| CryptoError::InvalidPublicKey)?;
+            assert!(VerifyingKey::<MlDsa65>::decode(&public).verify(&transcript, &decoded).is_ok());
+
+            signature.ml_dsa_65_sig = other.sign(&transcript).encode().as_slice().to_vec();
+            own.public.verify(b"test", &seed, &signature)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_halves_have_to_be_right() -> Result<(), CryptoError> {
+        let own = HybridKeypair::generate()?;
+        let whole = own.sign(b"test", b"message");
+        own.public.verify(b"test", b"message", &whole)?;
+        for change in [
+            |signature: &mut HybridSignature| signature.ml_dsa_65_sig[100] ^= 1,
+            |signature: &mut HybridSignature| signature.ml_dsa_65_sig.clear(),
+            |signature: &mut HybridSignature| signature.ed25519_sig[10] ^= 1,
+            |signature: &mut HybridSignature| signature.ed25519_sig.clear(),
+            |signature: &mut HybridSignature| signature.key_id[0] ^= 1,
+        ] {
+            let mut damaged = whole.clone();
+            change(&mut damaged);
+            assert!(own.public.verify(b"test", b"message", &damaged).is_err());
+        }
+        assert!(own.public.verify(b"other", b"message", &whole).is_err());
+        Ok(())
+    }
 }
