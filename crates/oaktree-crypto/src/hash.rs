@@ -213,13 +213,3 @@ impl ContentHasher {
         }
     }
 }
-
-pub fn blake3_raw(data: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    if data.len() >= PARALLEL_HASH_THRESHOLD {
-        hasher.update_rayon(data);
-    } else {
-        hasher.update(data);
-    }
-    *hasher.finalize().as_bytes()
-}

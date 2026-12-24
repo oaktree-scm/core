@@ -140,10 +140,6 @@ impl KeyRing {
         Ok(ring)
     }
 
-    pub fn single() -> Result<Self, CryptoError> {
-        Self::new(vec![Arc::new(KeySet::generate(1, 0)?)])
-    }
-
     pub fn replace(&self, mut sets: Vec<Arc<KeySet>>) -> Result<(), CryptoError> {
         sets.sort_by_key(|set| std::cmp::Reverse(set.id));
         if sets.first().is_none_or(|newest| newest.distrusted) {
@@ -228,7 +224,7 @@ mod tests {
 
     #[test]
     fn older_signatures_stay_valid_after_a_rotation() -> Result<(), CryptoError> {
-        let ring = KeyRing::single()?;
+        let ring = KeyRing::new(vec![Arc::new(KeySet::generate(1, 0)?)])?;
         let old = ring.sign(b"test", b"message");
         let mut sets = ring.sets().to_vec();
         sets.push(Arc::new(KeySet::generate(2, 1)?));

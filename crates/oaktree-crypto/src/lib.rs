@@ -7,7 +7,7 @@ pub mod pq_sign;
 pub mod tls;
 
 pub use hash::{
-    ContentDigests, ContentHasher, HashDomain, ObjectId, blake3_raw, constant_time_eq, hash_chunks, hash_domain, keyed_mac,
+    ContentDigests, ContentHasher, HashDomain, ObjectId, constant_time_eq, hash_chunks, hash_domain, keyed_mac,
     keyed_mac_chunks, sha256, sha256_hex,
 };
 pub use jws::{Jwk, JwkSet, JwtSigner, verify_jwt};
