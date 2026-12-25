@@ -31,11 +31,7 @@ x25519-dalek = { workspace = true }
 x509-parser = { workspace = true }
 zeroize = { workspace = true }
 
-[build-dependencies]
-oaktree-hygiene = { path = "../oaktree-hygiene" }
-
 [dev-dependencies]
 ml-dsa = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
-
