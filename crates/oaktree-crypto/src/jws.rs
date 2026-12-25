@@ -193,3 +193,162 @@ impl JwtSigner {
         Ok(format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref())))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::rsa::KeySize;
+    use aws_lc_rs::signature::{Ed25519KeyPair, RsaKeyPair};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    type Signs = Box<dyn Fn(&[u8]) -> TestResult<Vec<u8>>>;
+
+    fn encode(bytes: impl AsRef<[u8]>) -> String {
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn key(kty: &str) -> Jwk {
+        Jwk {
+            kty: kty.to_string(),
+            kid: None,
+            alg: None,
+            key_use: None,
+            crv: None,
+            x: None,
+            y: None,
+            n: None,
+            e: None,
+        }
+    }
+
+    fn signers() -> TestResult<Vec<(&'static str, Jwk, Signs)>> {
+        let mut all: Vec<(&'static str, Jwk, Signs)> = Vec::new();
+        let schemes: [(&str, &'static dyn signature::RsaEncoding); 4] = [
+            ("RS256", &signature::RSA_PKCS1_SHA256),
+            ("RS384", &signature::RSA_PKCS1_SHA384),
+            ("RS512", &signature::RSA_PKCS1_SHA512),
+            ("PS256", &signature::RSA_PSS_SHA256),
+        ];
+        for (alg, scheme) in schemes {
+            let pair = RsaKeyPair::generate(KeySize::Rsa2048)?;
+            let public = pair.public_key();
+            let jwk = Jwk {
+                n: Some(encode(public.modulus().big_endian_without_leading_zero())),
+                e: Some(encode(public.exponent().big_endian_without_leading_zero())),
+                ..key("RSA")
+            };
+            let sign = move |message: &[u8]| {
+                let mut sig = vec![0; pair.public_modulus_len()];
+                pair.sign(scheme, &SystemRandom::new(), message, &mut sig)?;
+                Ok(sig)
+            };
+            all.push((alg, jwk, Box::new(sign)));
+        }
+        let curves: [(&str, &str, &'static signature::EcdsaSigningAlgorithm); 2] = [
+            ("ES256", "P-256", &signature::ECDSA_P256_SHA256_FIXED_SIGNING),
+            ("ES384", "P-384", &signature::ECDSA_P384_SHA384_FIXED_SIGNING),
+        ];
+        for (alg, curve, scheme) in curves {
+            let pair = EcdsaKeyPair::generate(scheme)?;
+            let point = &pair.public_key().as_ref()[1..];
+            let (x, y) = point.split_at(point.len() / 2);
+            let jwk = Jwk {
+                crv: Some(curve.to_string()),
+                x: Some(encode(x)),
+                y: Some(encode(y)),
+                ..key("EC")
+            };
+            let sign = move |message: &[u8]| {
+                Ok(pair.sign(&SystemRandom::new(), message)?.as_ref().to_vec())
+            };
+            all.push((alg, jwk, Box::new(sign)));
+        }
+        let pair = Ed25519KeyPair::generate()?;
+        let jwk = Jwk {
+            crv: Some("Ed25519".to_string()),
+            x: Some(encode(pair.public_key())),
+            ..key("OKP")
+        };
+        all.push(("EdDSA", jwk, Box::new(move |message| Ok(pair.sign(message).as_ref().to_vec()))));
+        Ok(all)
+    }
+
+    fn token(header: &str, claims: &str, sign: &Signs) -> TestResult<String> {
+        let signed = format!("{}.{}", encode(header), encode(claims));
+        let sig = sign(signed.as_bytes())?;
+        Ok(format!("{signed}.{}", encode(sig)))
+    }
+
+    fn accepts(token: &str, keys: &[Jwk]) -> bool {
+        let keys = JwkSet { keys: keys.to_vec() };
+        verify_jwt::<serde_json::Value>(token, &keys).is_ok()
+    }
+
+    #[test]
+    fn a_token_from_another_service_is_only_taken_with_its_own_key_and_algorithm() -> TestResult {
+        let signers = signers()?;
+        let claims = r#"{"sub":"alice"}"#;
+        for (alg, jwk, sign) in &signers {
+            let good = token(&format!(r#"{{"alg":"{alg}"}}"#), claims, sign)?;
+            for (other, theirs, _) in &signers {
+                assert_eq!(accepts(&good, std::slice::from_ref(theirs)), alg == other, "{alg} {other}");
+                let renamed = token(&format!(r#"{{"alg":"{other}"}}"#), claims, sign)?;
+                assert_eq!(accepts(&renamed, std::slice::from_ref(jwk)), alg == other, "{alg} {other}");
+            }
+            let every: Vec<Jwk> = signers.iter().map(|(_, jwk, _)| jwk.clone()).collect();
+            assert!(accepts(&good, &every));
+            assert!(!accepts(&good, &[]));
+
+            let parts: Vec<&str> = good.split('.').collect();
+            let swapped = format!("{}.{}.{}", parts[0], encode(r#"{"sub":"mallory"}"#), parts[2]);
+            let cut = &good[..good.len() - 4];
+            let unsigned = format!("{}.{}.", encode(r#"{"alg":"none"}"#), parts[1]);
+            let bare = format!("{}.{}.", parts[0], parts[1]);
+            for forged in [swapped.as_str(), cut, &unsigned, &bare, parts[1], ""] {
+                assert!(!accepts(forged, &every), "{alg}: {forged}");
+            }
+            let must = token(&format!(r#"{{"alg":"{alg}","crit":["exp"]}}"#), claims, sign)?;
+            assert!(!accepts(&must, &every));
+
+            let named = |kid: Option<&str>, only: Option<&str>, purpose: Option<&str>| Jwk {
+                kid: kid.map(str::to_string),
+                alg: only.map(str::to_string),
+                key_use: purpose.map(str::to_string),
+                ..jwk.clone()
+            };
+            let with_id = token(&format!(r#"{{"alg":"{alg}","kid":"one"}}"#), claims, sign)?;
+            for (held, fine) in [
+                (named(Some("one"), Some(alg), Some("sig")), true),
+                (named(None, None, None), true),
+                (named(Some("two"), None, None), false),
+                (named(None, Some("HS256"), None), false),
+                (named(None, None, Some("enc")), false),
+            ] {
+                assert_eq!(accepts(&with_id, &[held]), fine, "{alg}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_or_weak_key_is_never_used() -> TestResult {
+        for (alg, jwk, sign) in &signers()? {
+            let good = token(&format!(r#"{{"alg":"{alg}"}}"#), "{}", sign)?;
+            for value in [None, Some(String::new()), Some("!".to_string()), Some(encode([1]))] {
+                let broken = Jwk {
+                    x: jwk.x.as_ref().and(value.clone()),
+                    n: jwk.n.as_ref().and(value),
+                    ..jwk.clone()
+                };
+                assert!(!accepts(&good, &[broken]), "{alg}");
+            }
+            let elsewhere = Jwk {
+                crv: Some("P-521".to_string()),
+                kty: if jwk.n.is_some() { "EC" } else { "RSA" }.to_string(),
+                ..jwk.clone()
+            };
+            assert!(!accepts(&good, &[elsewhere]), "{alg}");
+        }
+        Ok(())
+    }
+}

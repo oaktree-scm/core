@@ -128,6 +128,17 @@ pub struct Changeset {
 
 impl Changeset {
     pub fn validate_hygiene(&self) -> Result<(), CoreError> {
+        for (what, count, most) in [
+            ("parents", self.parents.len(), MAX_PARENTS),
+            ("notes", self.metadata.len(), MAX_METADATA_ENTRIES),
+            ("files", self.mutations.len(), MAX_MUTATIONS),
+        ] {
+            if count > most {
+                return Err(CoreError::TooLarge(format!(
+                    "one change may have at most {most} {what}, not {count}; split it up"
+                )));
+            }
+        }
         let _ = validate_identifier(&self.author, MAX_AUTHOR_BYTES)?;
         let _ = validate_clean_text(&self.message, MAX_MESSAGE_BYTES)?;
         for (k, v) in &self.metadata {

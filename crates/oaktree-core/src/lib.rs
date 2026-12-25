@@ -9,7 +9,9 @@ pub use changeset::{
     CHANGESET_COSIG_DOMAIN, CHANGESET_SIGN_DOMAIN, CONTRIBUTORS_META_KEY, Changeset,
     Contribution, ContributorAttestation, ContributorRole, FileMode, FileMutation,
 };
-pub use chunker::{BlobDescriptor, ChunkSlice, ChunkerParams, FastCdcChunker, RawChunk};
+pub use chunker::{
+    BlobDescriptor, ChunkSlice, ChunkerParams, FastCdcChunker, LARGEST_FILE_BYTES, RawChunk,
+};
 pub use codec::{CanonicalReader, CanonicalWriter};
 pub use diff::{DiffHunk, DiffLine, DiffLineKind, DiffOp, histogram_diff_lines, unified_hunks};
 pub use path::{MAX_SEGMENT_BYTES, RepoPath, validate_safe_symlink_target};
@@ -28,6 +30,8 @@ pub enum CoreError {
     Decode(String),
     #[error("payload exceeds protocol safety bound")]
     BoundExceeded,
+    #[error("{0}")]
+    TooLarge(String),
     #[error("missing changeset signature")]
     MissingSignature,
     #[error("cryptographic error: {0}")]
@@ -213,5 +217,69 @@ mod tests {
             .map(|l| l.content.as_str())
             .collect();
         assert_eq!(inserted, vec!["fn inserted() {", "    let z = 9;", "}"]);
+    }
+
+    struct Trickle<'a>(&'a [u8], usize);
+
+    impl std::io::Read for Trickle<'_> {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            let size = self.0.len().min(into.len()).min(self.1);
+            into[..size].copy_from_slice(&self.0[..size]);
+            self.0 = &self.0[size..];
+            Ok(size)
+        }
+    }
+
+    #[test]
+    fn a_file_read_piece_by_piece_is_cut_like_one_held_whole() -> std::io::Result<()> {
+        let chunker = FastCdcChunker::new(ChunkerParams::default());
+        let mut state = 7u64;
+        let mut noise = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u8
+        };
+        let window = 4 << 20;
+        let mut data: Vec<u8> = (0..window * 2 + 300_000).map(|_| noise()).collect();
+        data[window - 200_000..window + 200_000].fill(0);
+        let sizes = [0, 1, 65_536, 65_537, 131_072, window - 1, window, window + 1, data.len()];
+        for size in sizes {
+            let whole = &data[..size];
+            let (id, descriptor, parts) = chunker.chunk_bytes(whole);
+            for step in [usize::MAX, 70_001] {
+                let mut read = Vec::new();
+                let mut cuts = Vec::new();
+                let found = chunker.scan(&mut Trickle(whole, step), |part| {
+                    read.extend_from_slice(part);
+                    cuts.push(part.len());
+                    Ok::<_, std::io::Error>(())
+                })?;
+                assert_eq!(found, (id, descriptor.clone()), "{size} bytes, {step} at a time");
+                assert!(read == whole);
+                assert_eq!(cuts, parts.iter().map(|part| part.data.len()).collect::<Vec<_>>());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_file_that_is_accepted_can_be_read_again() -> Result<(), CoreError> {
+        let largest = usize::try_from(LARGEST_FILE_BYTES).unwrap_or(usize::MAX);
+        let part = ChunkerParams::default().min_size;
+        let of = |parts: usize| BlobDescriptor::Chunked {
+            chunks: (0..parts)
+                .map(|n| ChunkSlice {
+                    chunk_id: oaktree_crypto::hash_domain(oaktree_crypto::HashDomain::Chunk, b"part"),
+                    offset: (n * part) as u64,
+                    len: part as u32,
+                })
+                .collect(),
+            total_size: (parts * part) as u64,
+        };
+        let longest = of(largest / part);
+        let encoded = longest.encode_canonical();
+        assert!(encoded.len() <= crate::codec::MAX_WIRE_OBJECT_BYTES);
+        assert_eq!(BlobDescriptor::decode_canonical(&encoded)?.total_size(), LARGEST_FILE_BYTES);
+        assert!(BlobDescriptor::decode_canonical(&of(largest / part + 1).encode_canonical()).is_err());
+        Ok(())
     }
 }

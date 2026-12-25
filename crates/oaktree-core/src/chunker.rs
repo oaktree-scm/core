@@ -1,9 +1,14 @@
 use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
 use serde::{Deserialize, Serialize};
+use std::io::{self, Read};
 use crate::CoreError;
 use crate::codec::{CanonicalReader, CanonicalWriter};
 
 pub const INLINE_BLOB_MAX_BYTES: usize = 65_536;
+const SMALLEST_PART: usize = 16_384;
+const MOST_PARTS: usize = 1 << 20;
+pub const LARGEST_FILE_BYTES: u64 = (SMALLEST_PART * MOST_PARTS) as u64;
+const STREAM_WINDOW: usize = 4 << 20;
 
 const fn generate_gear_table() -> [u64; 256] {
     let mut table = [0u64; 256];
@@ -34,7 +39,7 @@ pub struct ChunkerParams {
 impl Default for ChunkerParams {
     fn default() -> Self {
         Self {
-            min_size: 16_384,
+            min_size: SMALLEST_PART,
             avg_size: 32_768,
             max_size: 131_072,
             inline_threshold: INLINE_BLOB_MAX_BYTES,
@@ -135,7 +140,7 @@ impl BlobDescriptor {
             }
             1 => {
                 let total_size = r.read_u64()?;
-                let count = r.read_count(262_144)?;
+                let count = r.read_count(MOST_PARTS)?;
                 let mut chunks = Vec::with_capacity(count.min(4096));
                 let mut expected_offset = 0u64;
                 for _ in 0..count {
@@ -177,82 +182,95 @@ impl FastCdcChunker {
         Self { params }
     }
 
-    pub fn chunk_bytes(&self, data: &[u8]) -> (ObjectId, BlobDescriptor, Vec<RawChunk>) {
-        if data.len() <= self.params.inline_threshold {
-            let chunk_id = hash_domain(HashDomain::Chunk, data);
-            let desc = BlobDescriptor::Inline {
-                chunk_id,
-                size: data.len() as u64,
-            };
-            let blob_id = desc.blob_id();
-            let raw = vec![RawChunk {
-                id: chunk_id,
-                offset: 0,
-                data: data.to_vec(),
-            }];
-            return (blob_id, desc, raw);
-        }
+    fn whole(&self, data: &[u8]) -> Option<BlobDescriptor> {
+        (data.len() <= self.params.inline_threshold).then(|| BlobDescriptor::Inline {
+            chunk_id: hash_domain(HashDomain::Chunk, data),
+            size: data.len() as u64,
+        })
+    }
 
+    fn cut_up(&self, data: &[u8], is_the_end: bool, slices: &mut Vec<ChunkSlice>) -> usize {
         let (mask_s, mask_l) = self.params.masks();
-        let mut raw_chunks = Vec::new();
-        let mut slices = Vec::new();
-        let mut pos = 0usize;
-        let total_len = data.len();
-
-        while pos < total_len {
+        let mut pos = 0;
+        while pos < data.len() && (is_the_end || data.len() - pos >= self.params.max_size) {
             let cut = self.next_cut(&data[pos..], mask_s, mask_l);
-            let slice_bytes = &data[pos..pos + cut];
-            let chunk_id = hash_domain(HashDomain::Chunk, slice_bytes);
-            let offset = pos as u64;
             slices.push(ChunkSlice {
-                chunk_id,
-                offset,
+                chunk_id: hash_domain(HashDomain::Chunk, &data[pos..pos + cut]),
+                offset: slices.last().map_or(0, |last| last.offset + u64::from(last.len)),
                 len: cut as u32,
-            });
-            raw_chunks.push(RawChunk {
-                id: chunk_id,
-                offset,
-                data: slice_bytes.to_vec(),
             });
             pos += cut;
         }
+        pos
+    }
 
-        let desc = BlobDescriptor::Chunked {
-            chunks: slices,
-            total_size: total_len as u64,
+    pub fn chunk_bytes(&self, data: &[u8]) -> (ObjectId, BlobDescriptor, Vec<RawChunk>) {
+        let (blob_id, desc) = self.scan_slices(data);
+        let raw = |id: ObjectId, offset: u64, len: usize| RawChunk {
+            id,
+            offset,
+            data: data[offset as usize..offset as usize + len].to_vec(),
         };
-        let blob_id = desc.blob_id();
-        (blob_id, desc, raw_chunks)
+        let chunks = match &desc {
+            BlobDescriptor::Inline { chunk_id, .. } => vec![raw(*chunk_id, 0, data.len())],
+            BlobDescriptor::Chunked { chunks, .. } => {
+                chunks.iter().map(|c| raw(c.chunk_id, c.offset, c.len as usize)).collect()
+            }
+        };
+        (blob_id, desc, chunks)
     }
 
     pub fn scan_slices(&self, data: &[u8]) -> (ObjectId, BlobDescriptor) {
-        if data.len() <= self.params.inline_threshold {
-            let chunk_id = hash_domain(HashDomain::Chunk, data);
-            let desc = BlobDescriptor::Inline {
-                chunk_id,
-                size: data.len() as u64,
-            };
-            return (desc.blob_id(), desc);
-        }
-        let (mask_s, mask_l) = self.params.masks();
-        let mut slices = Vec::with_capacity(data.len() / self.params.avg_size.max(1) + 2);
-        let mut pos = 0usize;
-        let total_len = data.len();
-        while pos < total_len {
-            let cut = self.next_cut(&data[pos..], mask_s, mask_l);
-            let chunk_id = hash_domain(HashDomain::Chunk, &data[pos..pos + cut]);
-            slices.push(ChunkSlice {
-                chunk_id,
-                offset: pos as u64,
-                len: cut as u32,
-            });
-            pos += cut;
-        }
-        let desc = BlobDescriptor::Chunked {
-            chunks: slices,
-            total_size: total_len as u64,
-        };
+        let desc = self.whole(data).unwrap_or_else(|| {
+            let mut chunks = Vec::with_capacity(data.len() / self.params.avg_size.max(1) + 2);
+            self.cut_up(data, true, &mut chunks);
+            BlobDescriptor::Chunked {
+                chunks,
+                total_size: data.len() as u64,
+            }
+        });
         (desc.blob_id(), desc)
+    }
+
+    pub fn scan<E: From<io::Error>>(
+        &self,
+        source: &mut impl Read,
+        mut each: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(ObjectId, BlobDescriptor), E> {
+        let window = STREAM_WINDOW.max(2 * self.params.max_size);
+        let mut chunks: Vec<ChunkSlice> = Vec::new();
+        let mut total_size = 0;
+        let mut held = Vec::new();
+        loop {
+            let wanted = window - held.len();
+            let read = source.by_ref().take(wanted as u64).read_to_end(&mut held)?;
+            total_size += read as u64;
+            let is_the_end = read < wanted;
+            if is_the_end && chunks.is_empty() && let Some(desc) = self.whole(&held) {
+                each(&held)?;
+                return Ok((desc.blob_id(), desc));
+            }
+            let known = chunks.len();
+            let used = self.cut_up(&held, is_the_end, &mut chunks);
+            if chunks.len() > MOST_PARTS {
+                return Err(E::from(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("a file may have at most {LARGEST_FILE_BYTES} bytes"),
+                )));
+            }
+            let mut from = 0;
+            for chunk in &chunks[known..] {
+                let to = from + chunk.len as usize;
+                each(&held[from..to])?;
+                from = to;
+            }
+            held.drain(..used);
+            if is_the_end {
+                break;
+            }
+        }
+        let desc = BlobDescriptor::Chunked { chunks, total_size };
+        Ok((desc.blob_id(), desc))
     }
 
     fn next_cut(&self, buf: &[u8], mask_s: u64, mask_l: u64) -> usize {
