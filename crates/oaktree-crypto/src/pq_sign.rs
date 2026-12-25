@@ -1,11 +1,12 @@
 use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey};
 use ed25519_dalek::{Signature as EdSignature, Signer as _, SigningKey as EdSigningKey, VerifyingKey as EdVerifyingKey};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 use crate::hash::{HashDomain, constant_time_eq, hash_chunks};
 use crate::{CryptoError, fill_random};
 
+const ML_DSA_65_KEY: usize = 1952;
 const TRANSCRIPT_PREFIX: &[u8] = b"OAKTREE-HYBRID-PQ-SIG-V1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -16,9 +17,14 @@ pub struct HybridPublicKey {
     #[serde(with = "crate::encoding")]
     #[schemars(with = "String")]
     pub ed25519: [u8; 32],
-    #[serde(with = "crate::encoding")]
+    #[serde(serialize_with = "crate::encoding::serialize", deserialize_with = "ml_dsa_65_key")]
     #[schemars(with = "String")]
     pub ml_dsa_65: Vec<u8>,
+}
+
+fn ml_dsa_65_key<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<u8>, D::Error> {
+    let key: Box<[u8; ML_DSA_65_KEY]> = crate::encoding::deserialize(input)?;
+    Ok(key.to_vec())
 }
 
 impl HybridPublicKey {
