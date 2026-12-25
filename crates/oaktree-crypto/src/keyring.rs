@@ -168,10 +168,12 @@ impl KeyRing {
         self.current().signer.public_key()
     }
 
+    pub fn trusted_signer(&self, key_id: &[u8; 16]) -> Option<Arc<KeySet>> {
+        self.trusted().find(|set| set.signer.public_key().key_id == *key_id)
+    }
+
     pub fn public_key_by_id(&self, key_id: &[u8; 16]) -> Option<HybridPublicKey> {
-        self.trusted()
-            .map(|set| set.signer.public_key())
-            .find(|key| key.key_id == *key_id)
+        self.trusted_signer(key_id).map(|set| set.signer.public_key())
     }
 
     pub fn sign(&self, domain: &[u8], message: &[u8]) -> HybridSignature {
