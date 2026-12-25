@@ -230,7 +230,7 @@ pub struct LinkKey(Arc<Zeroizing<[u8; 32]>>);
 
 impl LinkKey {
     pub fn derive(root: &RootKey) -> Self {
-        let derived = root.fingerprint(b"oaktree.cluster.link.v1");
+        let derived = root.fingerprint(b"oaktree.cluster.link.v2");
         Self(Arc::new(Zeroizing::new(*derived.as_bytes())))
     }
 
