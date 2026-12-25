@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 
@@ -24,7 +24,7 @@ todo = "deny"
 unimplemented = "deny"
 
 [workspace.dependencies]
-oaktree-guard = { git = "https://github.com/oaktree-scm/guard", tag = "v0.1.0" }
+oaktree-guard = { git = "https://github.com/oaktree-scm/guard", tag = "v0.1.1" }
 aws-lc-rs = { version = "1.20.0" }
 base64 = "0.23.1"
 blake3 = { version = "1.8.9", features = ["rayon"] }
