@@ -1,0 +1,12 @@
+[package]
+name = "oaktree-dial"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util = { workspace = true }
+tokio = { workspace = true }
