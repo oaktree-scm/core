@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "oaktree-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "oaktree-crypto",
  "oaktree-guard",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "oaktree-crypto"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "oaktree-dial"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "tokio",
@@ -809,8 +809,8 @@ dependencies = [
 
 [[package]]
 name = "oaktree-guard"
-version = "0.1.1"
-source = "git+https://github.com/oaktree-scm/guard?tag=v0.1.1#62a013fdaccd46f1e86f7c46938a633e96239b17"
+version = "0.2.0"
+source = "git+https://github.com/oaktree-scm/guard?tag=v0.2.0#4b2a74c2380f4f1bcce5cddfc680b21689086155"
 
 [[package]]
 name = "oid-registry"
