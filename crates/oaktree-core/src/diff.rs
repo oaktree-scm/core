@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use oaktree_crypto::ObjectId;
 use serde::{Deserialize, Serialize};
+use crate::changeset::FileMode;
+use crate::path::RepoPath;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffOp {
@@ -47,6 +50,115 @@ impl DiffHunk {
         let short = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let last = self.new_start.saturating_add(self.new_lines.saturating_sub(1));
         (short(self.new_start), short(last))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameSpan {
+    pub start_line: usize,
+    pub line_count: usize,
+    pub origin_changeset: ObjectId,
+    pub author: String,
+    pub timestamp_ns: i64,
+    pub origin_start_line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameArtifact {
+    pub path: RepoPath,
+    pub revision: ObjectId,
+    pub total_lines: usize,
+    pub spans: Vec<BlameSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeSearchHit {
+    pub path: RepoPath,
+    pub line_number: usize,
+    pub column: usize,
+    pub line_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Copied {
+    pub source: RepoPath,
+    pub percent_same: u8,
+    pub moved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictHunk {
+    pub base_start_line: usize,
+    pub base_lines: Vec<String>,
+    pub ours_lines: Vec<String>,
+    pub theirs_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PathConflict {
+    ModifyDelete {
+        path: RepoPath,
+        modified_in_ours: bool,
+    },
+    ModeConflict {
+        path: RepoPath,
+        ours_mode: FileMode,
+        theirs_mode: FileMode,
+    },
+    BinaryOrSymlinkConflict {
+        path: RepoPath,
+    },
+    ContentConflict {
+        path: RepoPath,
+        hunks: Vec<ConflictHunk>,
+    },
+    FileDirectoryCollision {
+        path: RepoPath,
+    },
+}
+
+impl PathConflict {
+    pub fn from_the_other_side(self) -> Self {
+        match self {
+            Self::ModifyDelete {
+                path,
+                modified_in_ours,
+            } => Self::ModifyDelete {
+                path,
+                modified_in_ours: !modified_in_ours,
+            },
+            Self::ModeConflict {
+                path,
+                ours_mode,
+                theirs_mode,
+            } => Self::ModeConflict {
+                path,
+                ours_mode: theirs_mode,
+                theirs_mode: ours_mode,
+            },
+            Self::ContentConflict { path, hunks } => Self::ContentConflict {
+                path,
+                hunks: hunks
+                    .into_iter()
+                    .map(|hunk| ConflictHunk {
+                        ours_lines: hunk.theirs_lines,
+                        theirs_lines: hunk.ours_lines,
+                        ..hunk
+                    })
+                    .collect(),
+            },
+            same => same,
+        }
+    }
+
+    pub fn path(&self) -> &RepoPath {
+        match self {
+            Self::ModifyDelete { path, .. }
+            | Self::ModeConflict { path, .. }
+            | Self::BinaryOrSymlinkConflict { path }
+            | Self::ContentConflict { path, .. }
+            | Self::FileDirectoryCollision { path } => path,
+        }
     }
 }
 

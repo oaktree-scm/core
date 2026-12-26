@@ -8,12 +8,16 @@ pub mod sanitize;
 pub use changeset::{
     CHANGESET_COSIG_DOMAIN, CHANGESET_SIGN_DOMAIN, CONTRIBUTORS_META_KEY, Changeset,
     Contribution, ContributorAttestation, ContributorRole, FileMode, FileMutation,
+    LAND_RECEIPT_DOMAIN, LandReceipt, LandedChangeset, Position, RefOpLogEntry,
 };
 pub use chunker::{
     BlobDescriptor, ChunkSlice, ChunkerParams, FastCdcChunker, LARGEST_FILE_BYTES, RawChunk,
 };
-pub use codec::{CanonicalReader, CanonicalWriter};
-pub use diff::{DiffHunk, DiffLine, DiffLineKind, DiffOp, histogram_diff_lines, unified_hunks};
+pub use codec::{CanonicalReader, CanonicalWriter, LARGEST_PAGE, ObjectKind, RawCasWireFrame};
+pub use diff::{
+    BlameArtifact, BlameSpan, CodeSearchHit, ConflictHunk, Copied, DiffHunk, DiffLine,
+    DiffLineKind, DiffOp, PathConflict, histogram_diff_lines, unified_hunks,
+};
 pub use path::{MAX_SEGMENT_BYTES, RepoPath, validate_safe_symlink_target};
 pub use sanitize::{
     has_hidden_chars, is_hidden, validate_clean_text, validate_identifier, validate_kv_component,

@@ -1,7 +1,10 @@
+use oaktree_crypto::{HashDomain, ObjectId, hash_domain};
+use serde::{Deserialize, Serialize};
 use crate::CoreError;
 
 pub const MAX_WIRE_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_WIRE_ITEMS: usize = 1 << 20;
+pub const LARGEST_PAGE: usize = 1000;
 
 pub struct CanonicalWriter {
     buf: Vec<u8>,
@@ -138,5 +141,68 @@ impl<'a> CanonicalReader<'a> {
             return Err(CoreError::BoundExceeded);
         }
         Ok(count)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ObjectKind {
+    Chunk,
+    BlobDescriptor,
+    Changeset,
+    TreeNode,
+    Derived,
+}
+
+impl ObjectKind {
+    pub const fn to_tag(self) -> u8 {
+        match self {
+            Self::Chunk => 1,
+            Self::BlobDescriptor => 2,
+            Self::Changeset => 3,
+            Self::TreeNode => 4,
+            Self::Derived => 5,
+        }
+    }
+
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Chunk),
+            2 => Some(Self::BlobDescriptor),
+            3 => Some(Self::Changeset),
+            4 => Some(Self::TreeNode),
+            5 => Some(Self::Derived),
+            _ => None,
+        }
+    }
+
+    pub const fn hash_domain(self) -> HashDomain {
+        match self {
+            Self::Chunk => HashDomain::Chunk,
+            Self::BlobDescriptor => HashDomain::Blob,
+            Self::Changeset => HashDomain::Changeset,
+            Self::TreeNode => HashDomain::Tree,
+            Self::Derived => HashDomain::Derived,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawCasWireFrame {
+    pub id: ObjectId,
+    pub kind: ObjectKind,
+    pub raw_len: u32,
+    pub compressed: bool,
+    pub payload: Vec<u8>,
+}
+
+impl RawCasWireFrame {
+    pub fn plain(kind: ObjectKind, payload: Vec<u8>) -> Self {
+        Self {
+            id: hash_domain(kind.hash_domain(), &payload),
+            kind,
+            raw_len: u32::try_from(payload.len()).unwrap_or(u32::MAX),
+            compressed: false,
+            payload,
+        }
     }
 }

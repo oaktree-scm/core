@@ -12,6 +12,7 @@ use crate::sanitize::{validate_clean_text, validate_identifier};
 
 pub const CHANGESET_SIGN_DOMAIN: &[u8] = b"oaktree.changeset.sig.v1";
 pub const CHANGESET_COSIG_DOMAIN: &[u8] = b"oaktree.changeset.cosig.v1";
+pub const LAND_RECEIPT_DOMAIN: &[u8] = b"oaktree.land.receipt.v2";
 pub const CONTRIBUTORS_META_KEY: &str = "oak.contributors.v1";
 
 const CHANGESET_VERSION: u8 = 2;
@@ -406,4 +407,68 @@ impl Changeset {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Position {
+    pub id: ObjectId,
+    pub parents: Vec<ObjectId>,
+    pub depth: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedChangeset {
+    pub submitted_id: ObjectId,
+    pub landed_id: ObjectId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandReceipt {
+    pub repo_ns: String,
+    pub target_ref: String,
+    pub landed_changeset_id: ObjectId,
+    pub landed_stack: Vec<LandedChangeset>,
+    pub tree_manifest_id: ObjectId,
+    pub oplog_seq: u64,
+    pub auto_rebased: bool,
+    pub batch_size: usize,
+    pub server_signature: HybridSignature,
+}
+
+impl LandReceipt {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(160 + self.landed_stack.len() * 64);
+        for text in [&self.repo_ns, &self.target_ref] {
+            out.extend_from_slice(text.as_bytes());
+            out.push(0);
+        }
+        out.extend_from_slice(self.landed_changeset_id.as_bytes());
+        out.extend_from_slice(self.tree_manifest_id.as_bytes());
+        out.extend_from_slice(&self.oplog_seq.to_le_bytes());
+        for item in &self.landed_stack {
+            out.extend_from_slice(item.submitted_id.as_bytes());
+            out.extend_from_slice(item.landed_id.as_bytes());
+        }
+        out
+    }
+
+    pub fn verify(&self, authority: &HybridPublicKey) -> Result<(), CoreError> {
+        Ok(authority.verify(
+            LAND_RECEIPT_DOMAIN,
+            &self.signing_bytes(),
+            &self.server_signature,
+        )?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefOpLogEntry {
+    #[serde(default)]
+    pub seq: u64,
+    pub timestamp_ns: i64,
+    pub principal: String,
+    pub ref_name: String,
+    pub old_target: Option<ObjectId>,
+    pub new_target: Option<ObjectId>,
+    pub reason: String,
 }
